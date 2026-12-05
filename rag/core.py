@@ -392,6 +392,36 @@ def _sections(text):
     return [([t for _l, t in tr], b) for tr, b in out]
 
 
+def _pack_lines(para, size, overlap):
+    """A paragraph too long for one chunk is usually a list or a table: pack it
+    line by line so each entry stays whole, and repeat a table's header rows
+    in every chunk so a row keeps its column names. Only a single line longer
+    than size is cut into fixed windows."""
+    lines = para.split("\n")
+    head = ""
+    if (len(lines) > 2 and lines[0].lstrip().startswith("|")
+            and re.match(r"^\s*\|?[\s:|-]+\|?\s*$", lines[1])):
+        head, lines = lines[0] + "\n" + lines[1], lines[2:]
+    room = max(size - len(head) - 1, size // 2) if head else size
+    out, cur = [], ""
+    for line in lines:
+        if not line.strip():
+            continue
+        if len(line) > room:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.extend(chunk_text(line, room, overlap))
+        elif cur and len(cur) + 1 + len(line) > room:
+            out.append(cur)
+            cur = line
+        else:
+            cur = cur + "\n" + line if cur else line
+    if cur:
+        out.append(cur)
+    return [head + "\n" + c for c in out] if head else out
+
+
 def _pack_paragraphs(body, size, overlap):
     """Greedy-pack blank-line paragraphs up to size; a paragraph longer than
     size falls back to fixed windows."""
@@ -404,7 +434,7 @@ def _pack_paragraphs(body, size, overlap):
             if cur:
                 out.append(cur)
                 cur = ""
-            out.extend(chunk_text(para, size, overlap))
+            out.extend(_pack_lines(para, size, overlap))
         elif cur and len(cur) + 2 + len(para) > size:
             out.append(cur)
             cur = para

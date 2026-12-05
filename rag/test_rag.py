@@ -103,6 +103,32 @@ class TestChunkDocument(unittest.TestCase):
         long_doc = core.chunk_document("# H\n\n" + "z" * (size * 3), "x.md")
         self.assertGreaterEqual(len(long_doc), 3)
 
+    def test_long_list_keeps_each_entry_whole(self):
+        items = ["- entry %02d " % i + "v" * 90 for i in range(40)]
+        chunks = core.chunk_document("# Log\n" + "\n".join(items), "s.md")
+        self.assertGreater(len(chunks), 1)
+        for c in chunks:
+            for line in c.split("\n")[1:]:
+                self.assertIn(line, items)   # never cut mid-entry
+        joined = "\n".join(c.split("\n", 1)[1] for c in chunks)
+        self.assertEqual(joined.split("\n"), items)   # none lost or doubled
+
+    def test_long_table_repeats_its_header_rows(self):
+        head = "| id | what |\n|---|---|"
+        rows = ["| T%02d | " % i + "x" * 100 + " |" for i in range(30)]
+        chunks = core.chunk_document("# Board\n" + head + "\n" + "\n".join(rows), "s.md")
+        self.assertGreater(len(chunks), 1)
+        for c in chunks:
+            self.assertTrue(c.split("\n", 1)[1].startswith(head + "\n"))
+        found = [r for c in chunks for r in c.split("\n") if r.startswith("| T")]
+        self.assertEqual(found, rows)
+
+    def test_one_line_longer_than_size_still_windows(self):
+        line = "q" * (core.CHUNK_SIZE * 3)
+        chunks = core.chunk_document("# H\n" + line + "\nshort", "s.md")
+        self.assertGreaterEqual(len(chunks), 3)
+        self.assertTrue(all(len(c.split("\n", 1)[1]) <= core.CHUNK_SIZE for c in chunks))
+
     def test_non_markdown_keeps_windows_with_file_name(self):
         chunks = core.chunk_document("a\tb\n" * 1000, "title-db/facts.tsv")
         self.assertGreater(len(chunks), 1)

@@ -104,10 +104,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   into chunks of up to 1200 characters, and starts every chunk with the file
   name and heading trail (`notes.md > Q3. Water query`). A fixed
   800-character window split answers in two: one half named the topic, the
-  other held the fact, and neither matched a question about both. Other
-  files keep fixed windows, prefixed with the file name. On a 10-query test
-  over 250 notes, top-3 hits went from 8 to 9; on the repo eval, MRR went
-  from 0.866 to 0.921. Existing bases need `fxlla kb add` again (reindex
+  other held the fact, and neither matched a question about both. A list or
+  table too long for one chunk is packed line by line, so no entry is cut,
+  and a table repeats its header rows in every chunk. Other files keep fixed
+  windows, prefixed with the file name. On a 10-query test over 250 notes,
+  top-3 hits went from 8 to 10; on the repo eval, MRR went from 0.866 to
+  0.921. Existing bases need `fxlla kb add` again (reindex
   re-embeds the old chunks, it does not re-cut them).
 - `fxlla kb search` and `fxlla kb eval` prefix queries with the retrieval
   instruction Qwen3-Embedding was trained with (documents stay raw, so no
