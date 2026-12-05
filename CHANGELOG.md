@@ -100,6 +100,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   defect.
 
 ### Changed
+- `fxlla kb add` cuts markdown at its headings and packs whole paragraphs
+  into chunks of up to 1200 characters, and starts every chunk with the file
+  name and heading trail (`notes.md > Q3. Water query`). A fixed
+  800-character window split answers in two: one half named the topic, the
+  other held the fact, and neither matched a question about both. Other
+  files keep fixed windows, prefixed with the file name. On a 10-query test
+  over 250 notes, top-3 hits went from 8 to 9; on the repo eval, MRR went
+  from 0.866 to 0.921. Existing bases need `fxlla kb add` again (reindex
+  re-embeds the old chunks, it does not re-cut them).
 - `fxlla kb search` and `fxlla kb eval` prefix queries with the retrieval
   instruction Qwen3-Embedding was trained with (documents stay raw, so no
   reindex). On a 10-query English test over a 10k-chunk base it lifted
@@ -143,6 +152,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   prevent.
 
 ### Fixed
+- The embedding server started by `fxlla kb` used llama.cpp's default
+  512-token batch, so a chunk of dense text over 512 tokens (a symbol table
+  row) failed with HTTP 500 and aborted the whole `kb add`. It now starts
+  with an 8192-token batch.
 - A backend that exited after it loaded (a crash, an out-of-memory kill, a
   manual stop) stayed registered in the gateway, so every request for that
   model got "Connection refused" until an `/admin/unload`. The gateway now

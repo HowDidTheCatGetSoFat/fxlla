@@ -3,6 +3,7 @@ import http.server
 import importlib
 import io
 import json
+import re
 import os
 import shutil
 import socket
@@ -58,6 +59,59 @@ class TestCore(unittest.TestCase):
         os.environ.pop("FXLLA_KB_INDEX", None)
         con = sqlite3.connect(":memory:")
         self.assertIsNone(core._load_vec(con))
+
+
+class TestChunkDocument(unittest.TestCase):
+    def test_every_markdown_chunk_names_file_and_heading_trail(self):
+        text = ("# Notes\n\nintro\n\n## Q3. Water query\n\n" + "filler. " * 300
+                + "\n\nthe copy must land by CPU frame N+2.\n")
+        chunks = core.chunk_document(text, "notes/answers.md")
+        fact = [c for c in chunks if "N+2" in c]
+        self.assertEqual(len(fact), 1)
+        self.assertTrue(fact[0].startswith("answers.md > Notes > Q3. Water query\n"))
+        self.assertTrue(all(c.startswith("answers.md > Notes") for c in chunks))
+
+    def test_heading_trail_pops_to_the_right_level(self):
+        text = "# A\n## B\nb body\n### C\nc body\n## D\nd body\n"
+        heads = [c.split("\n")[0] for c in core.chunk_document(text, "x.md")]
+        self.assertEqual(heads, ["x.md > A > B", "x.md > A > B > C", "x.md > A > D"])
+
+    def test_heading_inside_code_fence_is_not_a_heading(self):
+        text = "# A\n```\n# not a heading\n```\nafter\n"
+        chunks = core.chunk_document(text, "x.md")
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("# not a heading", chunks[0])
+        self.assertTrue(chunks[0].startswith("x.md > A\n"))
+
+    def test_backtick_line_inside_tilde_fence_does_not_close_it(self):
+        text = "~~~\n# in\n```\n# still in\n~~~\n# out\nbody\n"
+        heads = [c.split("\n")[0] for c in core.chunk_document(text, "a.md")]
+        self.assertEqual(heads, ["a.md", "a.md > out"])
+
+    def test_skipped_heading_level(self):
+        text = "# A\n### C\nc body\n"
+        self.assertEqual(core.chunk_document(text, "x.md"), ["x.md > A > C\nc body"])
+
+    def test_paragraphs_pack_up_to_size_and_long_ones_window(self):
+        size = core.CHUNK_SIZE
+        paras = ["P%d " % i + "w" * (size // 3) for i in range(6)]
+        chunks = core.chunk_document("# H\n\n" + "\n\n".join(paras), "x.md")
+        bodies = [c.split("\n", 1)[1] for c in chunks]
+        self.assertTrue(all(len(b) <= size for b in bodies))
+        self.assertEqual(sorted(re.findall(r"P\d", "".join(bodies))),
+                         ["P%d" % i for i in range(6)])   # none lost or doubled
+        long_doc = core.chunk_document("# H\n\n" + "z" * (size * 3), "x.md")
+        self.assertGreaterEqual(len(long_doc), 3)
+
+    def test_non_markdown_keeps_windows_with_file_name(self):
+        chunks = core.chunk_document("a\tb\n" * 1000, "title-db/facts.tsv")
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(c.startswith("facts.tsv\n") for c in chunks))
+
+    def test_empty_inputs(self):
+        self.assertEqual(core.chunk_document("   ", "x.md"), [])
+        self.assertEqual(core.chunk_document("", "x.txt"), [])
+        self.assertEqual(core.chunk_document("# Only a heading\n", "x.md"), [])
 
 
 class TestQueryPrefix(unittest.TestCase):
@@ -209,6 +263,7 @@ class TestEmbedderLifecycle(unittest.TestCase):
         srv = {}
 
         def _fake_popen(*_a, **_k):
+            srv["argv"] = list(_a[0])
             def serve():
                 time.sleep(0.15)  # what a real model load costs, roughly
                 srv["s"] = http.server.HTTPServer(("127.0.0.1", port), _Health)
@@ -223,6 +278,11 @@ class TestEmbedderLifecycle(unittest.TestCase):
                 elapsed = time.monotonic() - begin
             # Ready at 0.15s. A one-second interval cannot come in under 0.6s.
             self.assertLess(elapsed, 0.6, "startup is dominated by the poll interval")
+            # The default 512-token physical batch rejected a 523-token chunk
+            # with HTTP 500 and aborted a whole `kb add`.
+            argv = srv["argv"]
+            self.assertEqual(argv[argv.index("-ub") + 1], "8192")
+            self.assertEqual(argv[argv.index("-b") + 1], "8192")
         finally:
             core.EMBED_PORT, core._embed_model = saved_port, saved_model
             core.subprocess.Popen = saved_popen

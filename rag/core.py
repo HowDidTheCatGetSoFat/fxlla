@@ -223,9 +223,15 @@ class Embedder:
             # degrades them silently, since a badly pooled vector is still a
             # vector. Verified: omitting the flag reproduces --pooling mean
             # bit-for-bit on nomic, while --pooling cls visibly differs.
+            # An embedding input must fit in one physical batch, and the default
+            # is 512 tokens: an 800-character chunk of hex-dense text (523
+            # tokens, seen in a symbol table) failed with HTTP 500 and aborted
+            # the whole `kb add`. With 8192 one input may be up to 8192 tokens;
+            # chunks stay far below (1200 characters plus a short header).
             self.proc = subprocess.Popen(
                 ["llama-server", "--embeddings", "-m", model, "--host", "127.0.0.1",
-                 "--port", str(EMBED_PORT)],
+                 "--port", str(EMBED_PORT), "-c", "8192", "-b", "8192",
+                 "-ub", "8192"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.started = True
             deadline = time.time() + _READY_TIMEOUT
@@ -349,6 +355,89 @@ def chunk_text(text, size=800, overlap=120):
     return out
 
 
+# Chunk body size for chunk_document, in characters (the header is extra).
+# Chosen on two tests (2026-12-05): 1200 beat 800 and 1600 on a 10-query
+# test over 250 notes (9 vs 8 and 7 of 10 in the top 3) and matched 800 on
+# the repo eval (MRR 0.921, up from 0.866 with plain 800-character windows).
+CHUNK_SIZE = 1200
+CHUNK_OVERLAP = 120
+_HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t#]*$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_MARKDOWN_EXTS = (".md", ".markdown", ".rst")
+
+
+def _sections(text):
+    """Split markdown into (heading trail, body) pairs. Headings inside fenced
+    code blocks are not headings."""
+    trail, body, out, fence = [], [], [], None
+    for line in text.splitlines():
+        # A fence opens on ``` or ~~~ indented at most 3 spaces and closes only
+        # on the same character, at least as long (CommonMark), so a ``` line
+        # inside a ~~~ block does not end it.
+        f = _FENCE.match(line)
+        if f and fence is None:
+            fence = f.group(1)
+        elif f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) \
+                and not line.strip()[len(f.group(1)):].strip():
+            fence = None
+        m = None if fence is not None else _HEADING.match(line)
+        if m:
+            out.append((list(trail), "\n".join(body)))
+            level = len(m.group(1))
+            trail = [t for t in trail if t[0] < level] + [(level, m.group(2).strip())]
+            body = []
+        else:
+            body.append(line)
+    out.append((list(trail), "\n".join(body)))
+    return [([t for _l, t in tr], b) for tr, b in out]
+
+
+def _pack_paragraphs(body, size, overlap):
+    """Greedy-pack blank-line paragraphs up to size; a paragraph longer than
+    size falls back to fixed windows."""
+    out, cur = [], ""
+    for para in re.split(r"\n[ \t]*\n", body):
+        para = para.strip()
+        if not para:
+            continue
+        if len(para) > size:
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.extend(chunk_text(para, size, overlap))
+        elif cur and len(cur) + 2 + len(para) > size:
+            out.append(cur)
+            cur = para
+        else:
+            cur = cur + "\n\n" + para if cur else para
+    if cur:
+        out.append(cur)
+    return out
+
+
+def chunk_document(text, source=""):
+    """Chunks that each say where they come from.
+
+    A fixed window cut an answer in two: one half named the topic, the other
+    held the fact, and neither matched a query about both. Markdown is now cut
+    at headings and packed by paragraph, and every chunk starts with the file
+    name and its heading trail, so the half that holds the fact still names
+    the topic. Other files keep fixed windows, prefixed with the file name.
+    """
+    name = os.path.basename(source)
+    is_md = name.lower().endswith(_MARKDOWN_EXTS)
+    out = []
+    if is_md:
+        for trail, body in _sections(text):
+            header = " > ".join([name] + trail)[:200]
+            for piece in _pack_paragraphs(body, CHUNK_SIZE, CHUNK_OVERLAP):
+                out.append(header + "\n" + piece)
+    else:
+        for piece in chunk_text(text, CHUNK_SIZE, CHUNK_OVERLAP):
+            out.append((name + "\n" + piece) if name else piece)
+    return out
+
+
 # Telemetry: one record per kb command in <state dir>/kb.jsonl, written after the
 # command finishes. Only counts, timings and the base name are recorded, never
 # query text, chunk text or paths. Commands fill in what they know with _note().
@@ -465,7 +554,7 @@ def cmd_add(args):
                     text = fh.read()
             except Exception:
                 continue
-            chunks = chunk_text(text)
+            chunks = chunk_document(text, f)
             if not chunks:
                 continue
             # embed first: on failure the existing chunks are left intact
@@ -673,7 +762,7 @@ def _eval_index(con, emb, files):
     total = 0
     for path in files:
         with open(path, encoding="utf-8", errors="ignore") as fh:
-            chunks = chunk_text(fh.read())
+            chunks = chunk_document(fh.read(), path)
         if not chunks:
             continue
         vecs = emb.embed(chunks)
