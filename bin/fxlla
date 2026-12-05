@@ -43,6 +43,7 @@ fxlla - local models (MLX + GGUF) on Apple Silicon
   fxlla eval [model ...]      Score chat models on quality and speed locally
                               (mechanical checks only; see evals/README.md)
   fxlla kb add|search|ls|rm   Knowledge bases (RAG) over your files (also 'stop',
+                              'sync <name>' to index only new or changed files,
                               'reindex <name>' to re-embed after changing model,
                               and 'eval' to score retrieval on the repo docs)
   fxlla graph index|def|refs  Code graph over Python (also callers|impact|unused)
@@ -2202,7 +2203,7 @@ cmd_complete() {
                   wire-opencode skills rm config completions help ;;
     catalog)    _complete_catalog ;;
     downloaded) _complete_downloaded ;;
-    kb)         printf '%s\n' add search ls rm reindex eval stop mcp wire-opencode ;;
+    kb)         printf '%s\n' add sync search ls rm reindex eval stop mcp wire-opencode ;;
     graph)      printf '%s\n' index def refs callers impact unused stats ls rm \
                   mcp wire-opencode ;;
     media)      printf '%s\n' image video voice edit upscale models loras timings weights jobs job cancel mcp wire-opencode ;;

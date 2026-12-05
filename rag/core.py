@@ -22,6 +22,7 @@ Usage (normally driven via `fxlla kb`):
 import argparse
 import contextlib
 import fcntl
+import fnmatch
 import glob
 import hashlib
 import json
@@ -306,12 +307,46 @@ class Embedder:
 
 def _db():
     os.makedirs(KB_DIR, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    # A search syncs (writes) too, so concurrent commands wait for the write
+    # lock instead of failing at once with "database is locked".
+    con = sqlite3.connect(DB_PATH, timeout=30)
     con.execute(
         "CREATE TABLE IF NOT EXISTS chunks "
         "(kb TEXT, source TEXT, idx INTEGER, text TEXT, emb BLOB)"
     )
     con.execute("CREATE INDEX IF NOT EXISTS chunks_kb ON chunks(kb)")
+    # What each source was indexed from, so `kb sync` re-reads only files whose
+    # mtime or size changed, and the paths a base was built from, so it also
+    # finds new files and drops deleted ones.
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS sources (kb TEXT, source TEXT, path TEXT, "
+        "mtime_ns INTEGER, size INTEGER, PRIMARY KEY (kb, source))")
+    create = ("CREATE TABLE IF NOT EXISTS roots (kb TEXT, path TEXT, given TEXT, "
+              "cwd TEXT, exclude TEXT, PRIMARY KEY (kb, path))")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(roots)")]
+    if cols and "given" not in cols:
+        # First layout (one day, unreleased): keyed by the path as typed, so
+        # the same relative path from two directories collided. Migrated in
+        # one transaction, re-checked under the lock, so a kill or a second
+        # process mid-way cannot lose the recorded paths.
+        con.commit()
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            cols = [r[1] for r in con.execute("PRAGMA table_info(roots)")]
+            if "given" not in cols:
+                rows = con.execute("SELECT kb, path, cwd, exclude FROM roots").fetchall()
+                con.execute("DROP TABLE roots")
+                con.execute(create)
+                for kb, given, cwd, exclude in rows:
+                    full = given if os.path.isabs(given) else os.path.join(cwd, given)
+                    con.execute("INSERT OR REPLACE INTO roots VALUES (?,?,?,?,?)",
+                                (kb, os.path.realpath(full), given, cwd, exclude))
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+    con.execute(create)
+    con.commit()
     return con
 
 
@@ -532,6 +567,8 @@ def cmd_rm(args):
     _valid_kb(args.name)
     con = _db()
     n = con.execute("DELETE FROM chunks WHERE kb=?", (args.name,)).rowcount
+    con.execute("DELETE FROM sources WHERE kb=?", (args.name,))
+    con.execute("DELETE FROM roots WHERE kb=?", (args.name,))
     # Dropping a vec0 virtual table needs the extension loaded on this connection.
     # Load it best-effort; if it is unavailable the stale index is left behind and
     # a later search rebuilds it once the extension is present.
@@ -570,36 +607,269 @@ def _gather(paths):
     return files
 
 
+def _excluded(path, patterns):
+    """True when path matches a --exclude glob, on the path as walked or its
+    basename ('notes/data/*.json' or '*.json')."""
+    norm = path[2:] if path.startswith("./") else path
+    return any(fnmatch.fnmatchcase(norm, pat) or
+               fnmatch.fnmatchcase(os.path.basename(norm), pat)
+               for pat in patterns)
+
+
+def _stat_key(path):
+    st = os.stat(path)
+    return st.st_mtime_ns, st.st_size
+
+
+def _index_file(con, emb, kb, source, path):
+    """(Re)index one file under the key `source`. Returns its chunk count, or
+    None when the file could not be read."""
+    try:
+        # stat before reading: a save in between then leaves an older mtime
+        # on record, and the next sync reads the file again.
+        mtime_ns, size = _stat_key(path)
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    chunks = chunk_document(text, source)
+    if chunks:
+        # embed first: on failure the existing chunks are left intact
+        vecs = emb.embed(chunks)
+        _require_dim(con, kb, vecs[0])
+    con.execute("DELETE FROM chunks WHERE kb=? AND source=?", (kb, source))
+    if chunks:
+        con.executemany(
+            "INSERT INTO chunks VALUES (?,?,?,?,?)",
+            [(kb, source, i, c, _pack(v)) for i, (c, v) in enumerate(zip(chunks, vecs))])
+    con.execute("INSERT OR REPLACE INTO sources VALUES (?,?,?,?,?)",
+                (kb, source, os.path.realpath(path), mtime_ns, size))
+    con.commit()
+    return len(chunks)
+
+
+def _forget(con, kb, source):
+    con.execute("DELETE FROM chunks WHERE kb=? AND source=?", (kb, source))
+    con.execute("DELETE FROM sources WHERE kb=? AND source=?", (kb, source))
+    con.commit()
+
+
+def _drop_vec(con, kb):
+    # The vec0 index is judged stale by row count alone, so a file re-cut into
+    # the same number of chunks would keep serving the old vectors. Any change
+    # drops it; the next search rebuilds it from the chunks table.
+    _load_vec_raw(con)
+    try:
+        con.execute("DROP TABLE IF EXISTS %s" % _vec_table(kb))
+        con.commit()
+    except sqlite3.OperationalError:
+        pass
+
+
+def _key(path, given, cwd):
+    """The source key of a file found under a root: relative to the cwd of the
+    `kb add` that recorded the root when the root was given relative, else
+    absolute. Normalized, so './notes/a.md' and 'notes/a.md' are one key."""
+    full = path if os.path.isabs(path) else os.path.join(cwd, path)
+    if os.path.isabs(given):
+        return os.path.normpath(full)
+    return os.path.normpath(os.path.relpath(full, cwd))
+
+
+def _walk_root(given, cwd, exclude):
+    """(source key, path) for every file under one recorded root."""
+    full = given if os.path.isabs(given) else os.path.join(cwd, given)
+    out = []
+    for f in _gather([full]):
+        key = _key(f, given, cwd)
+        if not _excluded(key, exclude):
+            out.append((key, f))
+    return out
+
+
+def _resolve_keys(con, kb, pairs):
+    """A key already taken by a different file (the same relative path added
+    from two directories) falls back to the file's absolute path, so the two
+    never overwrite each other."""
+    owner = dict(con.execute("SELECT source, path FROM sources WHERE kb=?", (kb,)))
+    out = []
+    for key, path in pairs:
+        real = os.path.realpath(path)
+        have = owner.get(key)
+        if have is not None and have != real:
+            key = real
+        owner[key] = real            # two new files in one batch too
+        out.append((key, path))
+    return out
+
+
+def _update(con, emb, kb, pairs, force=False, log=print):
+    """Index the (source, path) pairs that are new or whose mtime or size
+    changed. Returns (files indexed, chunks, unchanged)."""
+    known = {src: (m, z) for src, m, z in con.execute(
+        "SELECT source, mtime_ns, size FROM sources WHERE kb=?", (kb,))}
+    # Before keys were normalized, `kb add ./notes` stored './notes/a.md'.
+    # Re-indexing under 'notes/a.md' must replace those chunks, not sit next
+    # to them: they have no sources row, so nothing else would prune them.
+    legacy = {}
+    for (src,) in con.execute(
+            "SELECT DISTINCT source FROM chunks WHERE kb=? AND source NOT IN "
+            "(SELECT source FROM sources WHERE kb=?)", (kb, kb)):
+        if os.path.normpath(src) != src:
+            legacy.setdefault(os.path.normpath(src), []).append(src)
+    files = total = same = 0
+    for source, path in pairs:
+        try:
+            key = _stat_key(path)
+        except OSError:
+            continue
+        if not force and known.get(source) == key:
+            same += 1
+            continue
+        n = _index_file(con, emb, kb, source, path)
+        if n is None:
+            continue
+        for old_key in legacy.pop(source, []):
+            con.execute("DELETE FROM chunks WHERE kb=? AND source=?", (kb, old_key))
+            con.commit()
+        files += 1
+        total += n
+        _note(chunks_added=total)
+        log(f"  {source}: {n} chunks")
+    return files, total, same
+
+
+@contextlib.contextmanager
+def _sync_lock(kb, wait=True):
+    """One sync per base at a time. Yields False when wait is off and another
+    process holds it (a search then skips its sync instead of queueing)."""
+    os.makedirs(KB_DIR, exist_ok=True)
+    fh = open(os.path.join(KB_DIR, "sync-%s.lock" % kb), "w")
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        fh.close()
+
+
 def cmd_add(args):
     _valid_kb(args.name)
-    files = _gather(args.paths)
-    if not files:
-        sys.exit("no text files found in the given paths")
+    exclude = list(args.exclude or [])
+    cwd = os.getcwd()
     con = _db()
-    total = 0
-    with Embedder() as emb:
-        for f in files:
-            try:
-                with open(f, encoding="utf-8", errors="ignore") as fh:
-                    text = fh.read()
-            except Exception:
-                continue
-            chunks = chunk_document(text, f)
-            if not chunks:
-                continue
-            # embed first: on failure the existing chunks are left intact
-            vecs = emb.embed(chunks)
-            _require_dim(con, args.name, vecs[0])
-            con.execute("DELETE FROM chunks WHERE kb=? AND source=?", (args.name, f))
-            con.executemany(
-                "INSERT INTO chunks VALUES (?,?,?,?,?)",
-                [(args.name, f, i, c, _pack(v)) for i, (c, v) in enumerate(zip(chunks, vecs))],
-            )
-            con.commit()
-            total += len(chunks)
-            _note(chunks_added=total)
-            print(f"  {f}: {len(chunks)} chunks")
-    print(f"indexed {len(files)} files, {total} chunks into '{args.name}'")
+    pairs = []
+    for given in args.paths:
+        for f in _gather([given]):
+            key = _key(f, given, cwd)
+            if not _excluded(key, exclude):
+                pairs.append((key, f))
+    if not pairs:
+        sys.exit("no text files found in the given paths")
+    pairs = _resolve_keys(con, args.name, pairs)
+    with _sync_lock(args.name), Embedder() as emb:
+        files, total, same = _update(con, emb, args.name, pairs, args.force)
+    for given in args.paths:
+        full = given if os.path.isabs(given) else os.path.join(cwd, given)
+        con.execute("INSERT OR REPLACE INTO roots VALUES (?,?,?,?,?)",
+                    (args.name, os.path.realpath(full), given,
+                     cwd, json.dumps(exclude)))
+    con.commit()
+    if files:
+        _drop_vec(con, args.name)
+    print(f"indexed {files} files, {total} chunks into '{args.name}'"
+          + (f" ({same} unchanged)" if same else ""))
+
+
+# A search indexes at most this many changed files itself, newest first, and
+# names the rest; so a search (or an MCP call with a client timeout) never
+# turns into a long re-index, and every search still makes progress.
+AUTOSYNC_MAX_FILES = 20
+
+
+def _sync(con, kb, emb=None, log=print, max_files=None):
+    """Bring a base up to date with its files: index what is new or changed
+    (by mtime and size) under the paths it was built from, and drop tracked
+    files that were deleted. Cheap when nothing changed: one stat per file.
+    Returns None when the base has no recorded paths, else (files, chunks,
+    removed, unchanged, skipped). `emb` is an open Embedder to reuse; without
+    one, one is started only if a file actually changed. Never removes
+    anything when a root is missing, unreadable or suddenly empty (an
+    unmounted disk is not a deleted file), and never removes chunks added
+    before paths were recorded."""
+    roots = con.execute("SELECT path, given, cwd, exclude FROM roots WHERE kb=?",
+                        (kb,)).fetchall()
+    if not roots:
+        return None
+    tracked = dict(con.execute("SELECT source, path FROM sources WHERE kb=?", (kb,)))
+    pairs, seen, unsafe = [], set(), False
+    for full, given, cwd, exclude in roots:
+        if not os.path.exists(full) or (os.path.isdir(full) and not os.access(full, os.R_OK | os.X_OK)):
+            unsafe = True
+            continue
+        found = _walk_root(given, cwd, json.loads(exclude or "[]"))
+        if not found and any(p == full or p.startswith(full + os.sep)
+                             for p in tracked.values()):
+            unsafe = True
+        for key, path in found:
+            real = os.path.realpath(path)    # one file reached from two roots
+            if real not in seen:
+                seen.add(real)
+                pairs.append((key, path))
+    pairs = _resolve_keys(con, kb, pairs)
+    seen = {k for k, _p in pairs}
+    gone = []
+    if unsafe:
+        log(f"  a path of '{kb}' is missing or empty; nothing is removed this time")
+    else:
+        gone = [src for src in tracked if src not in seen]
+    for src in gone:
+        _forget(con, kb, src)
+        log(f"  {src}: removed")
+    files = total = skipped = 0
+    stale = [(k, p) for k, p in pairs if _safe_stat(p) != _stat_row(con, kb, k)]
+    if max_files is not None and len(stale) > max_files:
+        # Newest first: the notes just written are the ones a search is most
+        # likely after. The rest wait for the next search or `kb sync`.
+        stale.sort(key=lambda kp: (_safe_stat(kp[1]) or (0, 0))[0], reverse=True)
+        skipped, stale = len(stale) - max_files, stale[:max_files]
+    if stale:
+        if emb is not None:
+            files, total, _same = _update(con, emb, kb, stale, log=log)
+        else:
+            with Embedder() as fresh:
+                files, total, _same = _update(con, fresh, kb, stale, log=log)
+    if files or gone:
+        _drop_vec(con, kb)
+    return files, total, len(gone), len(pairs) - len(stale) - skipped, skipped
+
+
+def cmd_sync(args):
+    _valid_kb(args.name)
+    with _sync_lock(args.name):
+        res = _sync(_db(), args.name)
+    if res is None:
+        sys.exit(f"'{args.name}' has no recorded paths: run 'fxlla kb add "
+                 f"{args.name} <paths>' once (unchanged files are skipped)")
+    files, total, gone, same, _skipped = res
+    print(f"synced '{args.name}': {files} files indexed ({total} chunks), "
+          f"{gone} removed, {same} unchanged")
+
+
+def _safe_stat(path):
+    try:
+        return _stat_key(path)
+    except OSError:
+        return None
+
+
+def _stat_row(con, kb, source):
+    row = con.execute("SELECT mtime_ns, size FROM sources WHERE kb=? AND source=?",
+                      (kb, source)).fetchone()
+    return tuple(row) if row else None
 
 
 # Chunk text is stored alongside the vector, so switching models re-embeds what
@@ -750,6 +1020,80 @@ def _top_k(con, kb, qv, k, vec):
     return scored[:k]
 
 
+# Exact names: hex addresses (0x1940), names with an underscore (FUN_1443c50a0,
+# VICTORY_MEM_DIRECT, __init__), letters with at least four digits (f1834) and
+# camelCase inside a word (RwLock). Similarity search alone ranks these
+# poorly: every hex address embeds like every other one. Short tokens such as
+# x86, mp4 or h264 are words, not names, and are left to similarity. ASCII
+# only, because SQLite's lower() folds ASCII only.
+_IDENT = re.compile(
+    r"(?<![A-Za-z0-9_])("
+    r"0x[0-9A-Fa-f]+"
+    r"|[A-Za-z0-9]*_[A-Za-z0-9_]*"
+    r"|(?=(?:[A-Za-z]*[0-9]){4})[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*"
+    r"|[A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]*"
+    r")(?![A-Za-z0-9_])")
+
+
+def _identifiers(query):
+    seen, out = set(), []
+    for tok in _IDENT.findall(query):
+        if len(tok.strip("_")) >= 3 and tok.lower() not in seen:
+            seen.add(tok.lower())
+            out.append(tok)
+    return out
+
+
+def _has_name(text, tok):
+    """tok in text as a whole name: 0x1940 does not match 0x19400."""
+    return re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(tok),
+                     text, re.I) is not None
+
+
+def _search(con, kb, query, qv, k, vec):
+    """Similarity search, with chunks that contain the query's exact names
+    (see _IDENT) ranked first. Ranking is by the share of those names a chunk
+    contains, then by similarity; a query without such names is plain
+    similarity search. Exact matches are found with SQL, so a name that
+    similarity would never surface still comes back."""
+    idents = _identifiers(query)
+    if not idents:
+        return _top_k(con, kb, qv, k, vec)
+    pool = {(src, idx): (s, txt) for s, src, idx, txt in
+            _top_k(con, kb, qv, max(k * 10, 50), vec)}
+    for tok in idents:
+        rows = con.execute(
+            "SELECT source, idx, text, emb FROM chunks WHERE kb=? "
+            "AND instr(lower(text), ?) > 0 LIMIT 2000", (kb, tok.lower())).fetchall()
+        for src, idx, txt, blob in rows:
+            if (src, idx) not in pool:
+                pool[(src, idx)] = (_cosine(qv, _unpack(blob)), txt)
+    ranked = []
+    for (src, idx), (s, txt) in pool.items():
+        share = sum(1 for t in idents if _has_name(txt, t)) / len(idents)
+        ranked.append((share, s, src, idx, txt))
+    ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    return [(s, src, idx, txt) for _share, s, src, idx, txt in ranked[:k]]
+
+
+def _autosync(con, kb, emb):
+    """The sync a search runs first. It must never cost the search itself: a
+    busy lock skips it, a large backlog is left to `kb sync`, and any failure
+    is reported on stderr and the search goes on."""
+    try:
+        with _sync_lock(kb, wait=False) as got:
+            if not got:
+                return
+            res = _sync(con, kb, emb, log=lambda _msg: None,
+                        max_files=AUTOSYNC_MAX_FILES)
+        if res and res[4]:
+            print(f"kb: indexed the {AUTOSYNC_MAX_FILES} newest changed files in "
+                  f"'{kb}'; {res[4]} more wait for 'fxlla kb sync {kb}'",
+                  file=sys.stderr)
+    except (Exception, SystemExit) as exc:
+        print(f"kb: sync before search skipped ({type(exc).__name__})", file=sys.stderr)
+
+
 def cmd_search(args):
     _valid_kb(args.name)
     con = _db()
@@ -758,9 +1102,13 @@ def cmd_search(args):
         sys.exit(f"knowledge base '{args.name}' is empty")
     with Embedder() as emb:
         _note(embed_cold=bool(emb.started))
+        # Notes change every few minutes; a search should see them without a
+        # manual sync. When nothing changed this is one stat per file.
+        if os.environ.get("FXLLA_KB_AUTOSYNC", "1").lower() not in ("0", "false", "no", "off"):
+            _autosync(con, args.name, emb)
         qv = emb.embed_query(args.query)
     _require_dim(con, args.name, qv)
-    top = _top_k(con, args.name, qv, args.k, _load_vec(con))
+    top = _search(con, args.name, args.query, qv, args.k, _load_vec(con))
     _note(hits=len(top), top_score=round(top[0][0], 4) if top else None)
     if args.json:
         print(json.dumps([
@@ -770,7 +1118,11 @@ def cmd_search(args):
         return
     for score, source, idx, text in top:
         print(f"[{score:.3f}] {source}#{idx}")
-        print("  " + " ".join(text.split())[:200])
+        if args.full:
+            print("\n".join("  " + line for line in text.splitlines()))
+            print()
+        else:
+            print("  " + " ".join(text.split())[:200])
 
 
 # Retrieval quality, so switching embedding models is a measurement rather than a
@@ -850,6 +1202,8 @@ def cmd_eval(args):
         for item in queries:
             begin = time.monotonic()
             qv = emb.embed_query(item["q"])
+            # Similarity only: eval compares embedding models, so exact-name
+            # ranking would blur the difference it exists to show.
             hits = _top_k(con, EVAL_KB, qv, args.k, vec)
             latencies.append(time.monotonic() - begin)
             ranked = [os.path.relpath(src, REPO_ROOT) for _s, src, _i, _t in hits]
@@ -918,11 +1272,19 @@ def main():
     ad = sub.add_parser("add")
     ad.add_argument("name")
     ad.add_argument("paths", nargs="+")
+    ad.add_argument("--exclude", action="append", metavar="GLOB",
+                    help="skip files matching GLOB (path or basename); repeatable")
+    ad.add_argument("--force", action="store_true",
+                    help="re-index files even when their mtime and size are unchanged")
+    sy = sub.add_parser("sync")
+    sy.add_argument("name")
     se = sub.add_parser("search")
     se.add_argument("name")
     se.add_argument("query")
     se.add_argument("-k", type=int, default=5)
     se.add_argument("-j", "--json", action="store_true")
+    se.add_argument("-n", "--full", action="store_true",
+                    help="print each hit's whole chunk instead of 200 characters")
     ri = sub.add_parser("reindex")
     ri.add_argument("name")
     ev = sub.add_parser("eval")
@@ -931,7 +1293,8 @@ def main():
     ev.add_argument("--keep", action="store_true",
                     help="leave the eval knowledge base in place for inspection")
     args = p.parse_args()
-    run = {"ls": cmd_ls, "rm": cmd_rm, "add": cmd_add, "search": cmd_search,
+    run = {"ls": cmd_ls, "rm": cmd_rm, "add": cmd_add, "sync": cmd_sync,
+           "search": cmd_search,
            "reindex": cmd_reindex, "eval": cmd_eval}[args.cmd]
     base = {"kb": args.name} if hasattr(args, "name") else {}
     defaults = {

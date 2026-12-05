@@ -10,7 +10,7 @@ Local retrieval-augmented search over your files. Standard library only, plus
 - `rag_mcp.py` - a minimal stdio MCP server exposing one tool, `rag_search`,
   so opencode and Claude Code can query a knowledge base.
 
-Driven through the CLI: `fxlla kb add|search|ls|rm`, `fxlla kb mcp`,
+Driven through the CLI: `fxlla kb add|sync|search|ls|rm`, `fxlla kb mcp`,
 `fxlla kb wire-opencode`.
 
 ## Requirements

@@ -329,6 +329,28 @@ fxlla kb search docs "how does eviction work"
 fxlla kb ls
 ```
 
+A base remembers the paths it was built from. `fxlla kb sync docs` re-reads
+only files that are new or whose mtime or size changed, and drops files that
+were deleted; with nothing changed it is one `stat` per file. `kb search` runs
+the same sync first, so a note written a minute ago is found without a manual
+step (`FXLLA_KB_AUTOSYNC=0` turns that off); it indexes at most the 20 newest
+changed files and leaves a larger backlog to `kb sync`. If a recorded path is
+missing or suddenly empty, an unmounted disk say, nothing is removed. `kb add` takes
+`--exclude GLOB` (path or basename, repeatable) and skips unchanged files
+unless given `--force`. `kb search --full` prints whole chunks instead of a
+200-character preview.
+
+Search is by similarity, but exact names in the query - hex addresses
+(`0x1940`), names with an underscore (`FUN_1443c50a0`, `VICTORY_MEM_DIRECT`),
+words mixing letters and digits, camelCase - are also looked up verbatim, and
+chunks that contain them rank first. Similarity alone ranks such names
+poorly: every hex address embeds much like every other one.
+
+Markdown is cut at its headings, and every chunk starts with the file name and
+heading trail, so a chunk that holds a fact still names its topic.
+`kb reindex` re-embeds stored chunks without re-cutting them; to re-cut a base
+after a chunking change, `kb add --force` it again.
+
 Expose it to your tools as an MCP server so any model can call `rag_search`:
 
 ```sh

@@ -6,6 +6,25 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 ## [Unreleased]
 
 ### Added
+- `fxlla kb sync <name>` brings a base up to date with its files: it indexes
+  only files that are new or whose mtime or size changed and drops deleted
+  ones, from the paths the base was built with (recorded by `kb add`). A
+  no-op sync takes about 0.1 s on 250 files. `kb search` syncs first, so new
+  notes are found without a manual step (`FXLLA_KB_AUTOSYNC=0` turns it off).
+  A search indexes at most the 20 newest changed files and says how many
+  wait for `kb sync`; it skips the sync when another one is running. A
+  missing or emptied path (an unmounted disk) never removes anything, and
+  chunks from before paths were recorded are never pruned. `kb add` now skips unchanged
+  files (`--force` to re-read them) and takes `--exclude GLOB`.
+- `fxlla kb search --full` (`-n`) prints whole chunks, so a fact can be
+  checked, not only the file.
+- `fxlla kb search` looks up exact names in the query verbatim (hex
+  addresses, names with an underscore, letters mixed with digits, camelCase)
+  and ranks chunks that contain them first. On 15 identifier queries drawn
+  from a 250-note base, a top-3 chunk held the name for 1 before and 15
+  after; plain questions are unchanged. A name matches only whole (`0x1940`
+  does not match `0x19400`); short tokens such as `x86` or `mp4` are left to
+  similarity. `kb eval` stays similarity-only, since it compares models.
 - `/monitor` gains an `externals` section for Strata, Ollama, LM Studio and
   ComfyUI, probed on demand over HTTP to 127.0.0.1 under a 1 s shared deadline,
   cached for 2 s, served stale when an engine is slow and backed off when it is

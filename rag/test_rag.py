@@ -830,6 +830,281 @@ class _FakeColdEmbedder(_FakeEmbedder):
     started = True
 
 
+class TestKbSync(unittest.TestCase):
+    """kb add skips unchanged files and records its paths; kb sync indexes new
+    and changed files and drops deleted or excluded ones."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        saved = (core.KB_DIR, core.DB_PATH, core.Embedder,
+                 os.environ.get("FXLLA_STATE_DIR"), os.getcwd())
+        def restore():
+            core.KB_DIR, core.DB_PATH, core.Embedder = saved[:3]
+            if saved[3] is None:
+                os.environ.pop("FXLLA_STATE_DIR", None)
+            else:
+                os.environ["FXLLA_STATE_DIR"] = saved[3]
+            os.chdir(saved[4])
+        self.addCleanup(restore)
+        core.KB_DIR = os.path.join(self.tmp, "kb")
+        core.DB_PATH = os.path.join(core.KB_DIR, "kb.db")
+        core.Embedder = _FakeEmbedder
+        os.environ["FXLLA_STATE_DIR"] = os.path.join(self.tmp, "state")
+        self.root = os.path.join(self.tmp, "proj")
+        os.makedirs(os.path.join(self.root, "notes", "data"))
+        self._write("notes/a.md", "# A\nalpha text\n")
+        self._write("notes/b.md", "# B\nbeta text\n")
+        self._write("notes/data/rows.json", '{"x": 1}')
+        os.chdir(self.root)
+
+    def _write(self, rel, text, bump=0):
+        path = os.path.join(self.root, rel)
+        with open(path, "w") as f:
+            f.write(text)
+        if bump:
+            st = os.stat(path)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + bump))
+
+    def _run(self, *argv):
+        out = io.StringIO()
+        saved = sys.argv
+        sys.argv = ["core.py"] + list(argv)
+        code = None
+        try:
+            with contextlib.redirect_stdout(out):
+                try:
+                    core.main()
+                except SystemExit as e:
+                    code = e.code
+        finally:
+            sys.argv = saved
+        return out.getvalue(), code
+
+    def _sources(self):
+        con = sqlite3.connect(core.DB_PATH)
+        try:
+            return sorted(r[0] for r in con.execute(
+                "SELECT DISTINCT source FROM chunks WHERE kb='k'"))
+        finally:
+            con.close()
+
+    def test_exclude_glob_on_path(self):
+        self._run("add", "k", "notes", "--exclude", "notes/data/*.json")
+        self.assertEqual(self._sources(), ["notes/a.md", "notes/b.md"])
+
+    def test_add_skips_unchanged_unless_forced(self):
+        self._run("add", "k", "notes")
+        out, _ = self._run("add", "k", "notes")
+        self.assertIn("indexed 0 files", out)
+        self.assertIn("unchanged", out)
+        out, _ = self._run("add", "k", "notes", "--force")
+        self.assertIn("indexed 3 files", out)
+
+    def test_sync_picks_up_new_changed_and_deleted_files(self):
+        self._run("add", "k", "notes", "--exclude", "*.json")
+        self._write("notes/c.md", "# C\ngamma\n")              # new
+        self._write("notes/a.md", "# A\nalpha CHANGED\n", 10**9)  # changed
+        os.remove(os.path.join(self.root, "notes", "b.md"))       # deleted
+        os.chdir(self.tmp)            # sync must not depend on the cwd
+        out, code = self._run("sync", "k")
+        self.assertIsNone(code)
+        self.assertIn("2 files indexed", out)
+        self.assertIn("1 removed", out)
+        self.assertEqual(self._sources(), ["notes/a.md", "notes/c.md"])
+        con = sqlite3.connect(core.DB_PATH)
+        text = con.execute("SELECT text FROM chunks WHERE source='notes/a.md'").fetchone()[0]
+        con.close()
+        self.assertIn("CHANGED", text)
+
+    def test_sync_noop_does_not_start_the_embedder(self):
+        self._run("add", "k", "notes")
+        class _Boom(_FakeEmbedder):
+            def __enter__(self):
+                raise AssertionError("embedder started for a no-op sync")
+        core.Embedder = _Boom
+        out, code = self._run("sync", "k")
+        self.assertIsNone(code)
+        self.assertIn("0 files indexed", out)
+
+    def test_sync_keeps_chunks_from_before_paths_were_recorded(self):
+        # A base built before paths were recorded must not lose its older
+        # sources the first time a search syncs after one new `kb add`.
+        self._run("add", "k", "notes")
+        con = sqlite3.connect(core.DB_PATH)
+        con.execute("INSERT INTO chunks VALUES ('k','legacy.md',0,'x',?)",
+                    (core._pack([1.0, 0.0, 0.5]),))
+        con.commit()
+        con.close()
+        out, _ = self._run("sync", "k")
+        self.assertIn("0 removed", out)
+        self.assertIn("legacy.md", self._sources())
+
+    def test_legacy_dot_keys_are_replaced_not_duplicated(self):
+        self._run("add", "k", "notes", "--exclude", "*.json")
+        con = sqlite3.connect(core.DB_PATH)
+        con.execute("DELETE FROM sources")          # as stored before this change
+        con.execute("UPDATE chunks SET source='./' || source")
+        con.commit()
+        con.close()
+        self._run("add", "k", "./notes", "--exclude", "*.json")
+        self.assertEqual(self._sources(), ["notes/a.md", "notes/b.md"])
+
+    def test_old_roots_layout_is_migrated(self):
+        self._run("add", "k", "notes", "--exclude", "*.json")
+        con = sqlite3.connect(core.DB_PATH)
+        con.execute("DROP TABLE roots")
+        con.execute("CREATE TABLE roots (kb TEXT, path TEXT, cwd TEXT, exclude TEXT, "
+                    "PRIMARY KEY (kb, path))")
+        con.execute("INSERT INTO roots VALUES ('k','notes',?,?)",
+                    (os.getcwd(), json.dumps(["*.json"])))
+        con.commit()
+        con.close()
+        out, code = self._run("sync", "k")
+        self.assertIsNone(code)
+        self.assertIn("0 removed", out)
+        self.assertIn("2 unchanged", out)
+
+    def test_dot_root_keys_match_between_add_and_sync(self):
+        self._run("add", "k", "./notes", "--exclude", "*.json")
+        self.assertEqual(self._sources(), ["notes/a.md", "notes/b.md"])
+        out, _ = self._run("sync", "k")
+        self.assertIn("0 files indexed", out)
+        self.assertIn("0 removed", out)
+
+    def test_same_relative_path_from_two_directories(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(other, "notes"))
+        with open(os.path.join(other, "notes", "a.md"), "w") as f:
+            f.write("# Other\nother text\n")
+        self._run("add", "k", "notes", "--exclude", "*.json")
+        os.chdir(other)
+        self._run("add", "k", "notes")
+        srcs = self._sources()
+        self.assertIn("notes/a.md", srcs)
+        self.assertIn(os.path.join(os.path.realpath(other), "notes", "a.md"), srcs)
+        out, _ = self._run("sync", "k")
+        self.assertIn("0 removed", out)
+        self.assertIn("0 files indexed", out)
+
+    def test_same_relative_path_twice_in_one_add(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(other, "notes"))
+        with open(os.path.join(other, "notes", "a.md"), "w") as f:
+            f.write("# Other\nother text\n")
+        # one key from the cwd, one from an absolute root: still two files
+        self._run("add", "k", "notes", os.path.join(other, "notes"))
+        os.chdir(other)
+        self._run("add", "k", "notes")
+        con = sqlite3.connect(core.DB_PATH)
+        n = con.execute("SELECT COUNT(DISTINCT path) FROM sources WHERE kb='k' "
+                        "AND path LIKE '%a.md'").fetchone()[0]
+        con.close()
+        self.assertEqual(n, 2)
+
+    def test_emptied_root_removes_nothing(self):
+        self._run("add", "k", "notes")
+        for name in ("a.md", "b.md"):
+            os.remove(os.path.join(self.root, "notes", name))
+        os.remove(os.path.join(self.root, "notes", "data", "rows.json"))
+        out, _ = self._run("sync", "k")
+        self.assertIn("0 removed", out)
+        self.assertEqual(len(self._sources()), 3)
+
+    def test_search_indexes_newest_of_a_large_backlog(self):
+        self._run("add", "k", "notes")
+        for i in range(core.AUTOSYNC_MAX_FILES + 1):
+            self._write("notes/n%02d.md" % i, "# N\nnote %d\n" % i)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self._run("search", "k", "note")
+        self.assertIn("kb sync k", err.getvalue())
+        srcs = self._sources()
+        self.assertEqual(len(srcs), 3 + core.AUTOSYNC_MAX_FILES)
+        missing = [("notes/n%02d.md" % i) for i in range(core.AUTOSYNC_MAX_FILES + 1)
+                   if "notes/n%02d.md" % i not in srcs]
+        self.assertEqual(len(missing), 1)
+        out, _ = self._run("sync", "k")          # the rest arrives with a sync
+        self.assertIn("1 files indexed", out)
+
+    def test_sync_without_recorded_paths_says_what_to_do(self):
+        out, code = self._run("sync", "nobase")
+        self.assertIn("kb add", str(code))
+
+    def test_rm_forgets_paths(self):
+        self._run("add", "k", "notes")
+        self._run("rm", "k")
+        _out, code = self._run("sync", "k")
+        self.assertIn("no recorded paths", str(code))
+
+    def test_search_syncs_first_so_new_notes_are_found(self):
+        self._run("add", "k", "notes")
+        self._write("notes/new.md", "# N\nfreshly written NEWMARK\n")
+        out, _ = self._run("search", "k", "NEWMARK", "--full")
+        self.assertIn("notes/new.md", out)
+
+    def test_autosync_can_be_turned_off(self):
+        self._run("add", "k", "notes")
+        self._write("notes/new.md", "# N\nNEWMARK\n")
+        os.environ["FXLLA_KB_AUTOSYNC"] = "0"
+        self.addCleanup(os.environ.pop, "FXLLA_KB_AUTOSYNC", None)
+        out, _ = self._run("search", "k", "NEWMARK")
+        self.assertNotIn("notes/new.md", out)
+
+    def test_missing_root_removes_nothing(self):
+        # An unmounted disk must not read as every file deleted.
+        self._run("add", "k", "notes")
+        moved = self.root + "-away"
+        os.rename(self.root, moved)
+        self.addCleanup(lambda: os.path.exists(moved) and os.rename(moved, self.root))
+        os.chdir(self.tmp)
+        out, _ = self._run("sync", "k")
+        self.assertIn("0 removed", out)
+        self.assertEqual(len(self._sources()), 3)
+
+    def test_full_prints_whole_chunk(self):
+        self._write("notes/long.md", "# L\n" + "word " * 100 + "TAILMARK\n")
+        self._run("add", "k", "notes")
+        short, _ = self._run("search", "k", "TAILMARK")
+        full, _ = self._run("search", "k", "TAILMARK", "--full")
+        self.assertNotIn("TAILMARK", short)    # the preview stops at 200 characters
+        self.assertIn("TAILMARK", full)
+
+
+class TestExactNames(unittest.TestCase):
+    def test_identifiers(self):
+        self.assertEqual(core._identifiers("what does FUN_1443c50a0 do at 0x1940"),
+                         ["FUN_1443c50a0", "0x1940"])
+        self.assertEqual(core._identifiers("TITLE lock wait per frame views RwLock"),
+                         ["RwLock"])
+        self.assertEqual(core._identifiers("world start dip in every run three fps"), [])
+        self.assertEqual(core._identifiers("frame f1834 and VICTORY_MEM_DIRECT"),
+                         ["f1834", "VICTORY_MEM_DIRECT"])
+        # words that only look like names are left to similarity search
+        self.assertEqual(core._identifiers("x86 mp4 MP3 h264 fps60 N+2 3.42 e.g 2026-12-05"), [])
+        self.assertEqual(core._identifiers("where is __init__ called"), ["__init__"])
+
+    def test_hex_name_matches_whole_names_only(self):
+        self.assertTrue(core._has_name("at 0x1940 here", "0x1940"))
+        self.assertFalse(core._has_name("at 0x19400 here", "0x1940"))
+        self.assertFalse(core._has_name("af1834", "f1834"))
+
+    def test_chunk_with_the_exact_name_ranks_first(self):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE chunks (kb TEXT, source TEXT, idx INTEGER, "
+                    "text TEXT, emb BLOB)")
+        rows = [("near.md", "about water readback rings", [1.0, 0.0]),
+                ("exact.md", "FUN_1443c50a0 submits the batch", [0.0, 1.0])]
+        for i, (src, text, vec) in enumerate(rows):
+            con.execute("INSERT INTO chunks VALUES ('k',?,?,?,?)",
+                        (src, i, text, core._pack(vec)))
+        qv = [1.0, 0.0]          # similarity prefers near.md
+        plain = core._search(con, "k", "water readback", qv, 1, None)
+        named = core._search(con, "k", "fun_1443c50a0 water", qv, 1, None)
+        self.assertEqual(plain[0][1], "near.md")
+        self.assertEqual(named[0][1], "exact.md")   # found by SQL, case-insensitive
+
+
 class TestKbEvents(unittest.TestCase):
     QUERY = "zebra-unique-query-text"
 
