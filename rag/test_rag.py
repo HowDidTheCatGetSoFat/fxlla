@@ -1083,6 +1083,10 @@ class TestExactNames(unittest.TestCase):
         # words that only look like names are left to similarity search
         self.assertEqual(core._identifiers("x86 mp4 MP3 h264 fps60 N+2 3.42 e.g 2026-12-05"), [])
         self.assertEqual(core._identifiers("where is __init__ called"), ["__init__"])
+        self.assertEqual(core._identifiers("bytes read at host.rs:4166 by PS_DeferredPedTexturedNC"),
+                         ["host.rs:4166", "PS_DeferredPedTexturedNC"])
+        self.assertTrue(core._has_name("see host.rs:4166-4169 there", "host.rs:4166"))
+        self.assertFalse(core._has_name("see host.rs:41660", "host.rs:4166"))
 
     def test_hex_name_matches_whole_names_only(self):
         self.assertTrue(core._has_name("at 0x1940 here", "0x1940"))

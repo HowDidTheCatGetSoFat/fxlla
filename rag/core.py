@@ -1020,7 +1020,8 @@ def _top_k(con, kb, qv, k, vec):
     return scored[:k]
 
 
-# Exact names: hex addresses (0x1940), names with an underscore (FUN_1443c50a0,
+# Exact names: source references (host.rs:4166), hex addresses (0x1940),
+# names with an underscore (FUN_1443c50a0, PS_DeferredPedTexturedNC,
 # VICTORY_MEM_DIRECT, __init__), letters with at least four digits (f1834) and
 # camelCase inside a word (RwLock). Similarity search alone ranks these
 # poorly: every hex address embeds like every other one. Short tokens such as
@@ -1028,7 +1029,8 @@ def _top_k(con, kb, qv, k, vec):
 # only, because SQLite's lower() folds ASCII only.
 _IDENT = re.compile(
     r"(?<![A-Za-z0-9_])("
-    r"0x[0-9A-Fa-f]+"
+    r"[A-Za-z0-9_-]+\.[A-Za-z]{1,6}:[0-9]+"
+    r"|0x[0-9A-Fa-f]+"
     r"|[A-Za-z0-9]*_[A-Za-z0-9_]*"
     r"|(?=(?:[A-Za-z]*[0-9]){4})[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*"
     r"|[A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]*"

@@ -18,8 +18,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   files (`--force` to re-read them) and takes `--exclude GLOB`.
 - `fxlla kb search --full` (`-n`) prints whole chunks, so a fact can be
   checked, not only the file.
-- `fxlla kb search` looks up exact names in the query verbatim (hex
-  addresses, names with an underscore, letters mixed with digits, camelCase)
+- `fxlla kb search` looks up exact names in the query verbatim (source
+  references such as `host.rs:4166`, hex addresses, names with an underscore,
+  letters mixed with digits, camelCase)
   and ranks chunks that contain them first. On 15 identifier queries drawn
   from a 250-note base, a top-3 chunk held the name for 1 before and 15
   after; plain questions are unchanged. A name matches only whole (`0x1940`
