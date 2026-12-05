@@ -158,10 +158,31 @@ def _require_server_model(wanted):
 
 # Runs a local llama.cpp embedding server for the lifetime of the context, or
 # reuses one that is already listening.
+# Query-side instruction per model family, matched on the weights' file name.
+# Qwen3-Embedding is trained with an instruction on the query only and raw
+# documents, so adding it needs no reindex; Qwen reports 1-5% better retrieval
+# with it. nomic and embeddinggemma want a prefix on BOTH sides, so a
+# query-only prefix would skew them; they stay unprefixed.
+_QUERY_PREFIXES = (
+    ("qwen3-embedding", "Instruct: Given a web search query, retrieve relevant "
+                        "passages that answer the query\nQuery: "),
+)
+
+
+def query_prefix(model_path):
+    name = os.path.basename(model_path or "").lower()
+    for marker, prefix in _QUERY_PREFIXES:
+        if marker in name:
+            return prefix
+    return ""
+
+
 class Embedder:
     # True when this instance launched the embedding server (a cold start),
     # false when it reused one that was already listening.
     started = False
+    # Weights of the selected model, set on enter; decides the query prefix.
+    model_path = None
 
     def __enter__(self):
         # A server someone else started is not ours to stop. Reusing it is also
@@ -170,6 +191,7 @@ class Embedder:
         self.proc = None
         self._lock = None
         wanted = _embed_model()
+        self.model_path = wanted
         # Naming a model that is not installed is a mistake worth reporting on its
         # own: otherwise a leftover server answers and the search quietly runs on
         # the previous model instead of the one that was asked for.
@@ -257,6 +279,10 @@ class Embedder:
             except Exception:
                 sys.exit("the embedding server on port %d stopped responding (%s)"
                          % (EMBED_PORT, first))
+
+    def embed_query(self, query):
+        """Embed one search query, with the model's query instruction."""
+        return self.embed([query_prefix(self.model_path) + query])[0]
 
     def __exit__(self, *_a):
         self._release_lock()
@@ -613,7 +639,7 @@ def cmd_search(args):
         sys.exit(f"knowledge base '{args.name}' is empty")
     with Embedder() as emb:
         _note(embed_cold=bool(emb.started))
-        qv = emb.embed([args.query])[0]
+        qv = emb.embed_query(args.query)
     _require_dim(con, args.name, qv)
     top = _top_k(con, args.name, qv, args.k, _load_vec(con))
     _note(hits=len(top), top_score=round(top[0][0], 4) if top else None)
@@ -704,7 +730,7 @@ def cmd_eval(args):
         results, latencies = [], []
         for item in queries:
             begin = time.monotonic()
-            qv = emb.embed([item["q"]])[0]
+            qv = emb.embed_query(item["q"])
             hits = _top_k(con, EVAL_KB, qv, args.k, vec)
             latencies.append(time.monotonic() - begin)
             ranked = [os.path.relpath(src, REPO_ROOT) for _s, src, _i, _t in hits]

@@ -100,6 +100,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   defect.
 
 ### Changed
+- `fxlla kb search` and `fxlla kb eval` prefix queries with the retrieval
+  instruction Qwen3-Embedding was trained with (documents stay raw, so no
+  reindex). On a 10-query English test over a 10k-chunk base it lifted
+  top-3 hits from 2 to 6. Other embedding models are unchanged: they need
+  a prefix on both sides, which would mean reindexing.
 - `fxlla wire-opencode`, `kb|graph|media wire-opencode` and `skills install`
   now write opencode's v2 config layout: the `local` provider goes under
   `providers` (`package`, `settings.baseURL`, `settings.apiKey`) and the

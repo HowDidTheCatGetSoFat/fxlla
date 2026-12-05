@@ -60,6 +60,37 @@ class TestCore(unittest.TestCase):
         self.assertIsNone(core._load_vec(con))
 
 
+class TestQueryPrefix(unittest.TestCase):
+    def test_qwen3_gets_instruction(self):
+        p = core.query_prefix("/s/models/embed-qwen3/Qwen3-Embedding-0.6B-Q8_0.gguf")
+        self.assertTrue(p.startswith("Instruct: "))
+        self.assertTrue(p.endswith("\nQuery: "))
+
+    def test_other_models_unprefixed(self):
+        # nomic and embeddinggemma need a prefix on both sides; query-only
+        # would skew them, so they get none.
+        for path in ("/s/models/embed/nomic-embed-text-v1.5.Q5_K_M.gguf",
+                     "/s/models/embed-gemma/embeddinggemma-300M-Q8_0.gguf",
+                     "", None):
+            self.assertEqual(core.query_prefix(path), "")
+
+    def test_embed_query_sends_prefixed_text(self):
+        emb = core.Embedder()
+        emb.model_path = "/x/Qwen3-Embedding-0.6B-Q8_0.gguf"
+        sent = []
+        emb._post = lambda texts: sent.extend(texts) or [[1.0, 0.0]]
+        self.assertEqual(emb.embed_query("shaders"), [1.0, 0.0])
+        self.assertEqual(sent, [core.query_prefix(emb.model_path) + "shaders"])
+
+    def test_documents_are_not_prefixed(self):
+        emb = core.Embedder()
+        emb.model_path = "/x/Qwen3-Embedding-0.6B-Q8_0.gguf"
+        sent = []
+        emb._post = lambda texts: sent.extend(texts) or [[1.0]] * len(texts)
+        emb.embed(["doc one", "doc two"])
+        self.assertEqual(sent, ["doc one", "doc two"])
+
+
 @unittest.skipUnless(_HAVE_VEC, "sqlite-vec not installed (run under uv run --with sqlite-vec)")
 class TestVecIndex(unittest.TestCase):
     # Builds a tiny store directly (no embedder) and checks the KNN index
@@ -702,6 +733,12 @@ class _FakeEmbedder:
     def embed(self, texts):
         return [[1.0, 0.0, 0.5] for _ in texts]
 
+    queries = []
+
+    def embed_query(self, query):
+        _FakeEmbedder.queries.append(query)
+        return self.embed([query])[0]
+
 
 class _FakeColdEmbedder(_FakeEmbedder):
     started = True
@@ -831,6 +868,14 @@ class TestKbEvents(unittest.TestCase):
         self.assertNotIn(self.QUERY, raw)
         self.assertNotIn("alpha beta", raw)
         self.assertNotIn(self.tmp, raw)
+
+    def test_search_embeds_the_query_through_embed_query(self):
+        # embed_query is what adds the model's query instruction; a search
+        # that called embed() directly would silently lose it.
+        self._main("add", "k1", self.doc)
+        _FakeEmbedder.queries = []
+        self._main("search", "k1", self.QUERY)
+        self.assertEqual(_FakeEmbedder.queries, [self.QUERY])
 
     def test_printed_output_is_unchanged_by_telemetry(self):
         self._main("add", "k1", self.doc)
