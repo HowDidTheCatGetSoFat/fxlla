@@ -1449,8 +1449,21 @@ cmd_on() {
     # two in step.
     local base="${FXLLA_OMLX_BASE:-$MODELS_DIR/.omlx/$name}"
     _omlx_ane_prep "$base" "$name" && export OMLX_QWEN35_ANE_COMPILE_CACHE=1
+    # omlx 0.8.5+ refuses a non-loopback bind without an API key and has no
+    # opt-out. Without OMLX_API_KEY, bind loopback: the LAN path is the
+    # gateway, which keeps its engines on 127.0.0.1 anyway.
+    local omlx_host
+    omlx_host="$(_omlx_bind_host "$FXLLA_HOST" "${OMLX_API_KEY:-}")"
+    # config.env assignments are not exported; omlx reads the key from env.
+    [ -n "${OMLX_API_KEY:-}" ] && export OMLX_API_KEY
+    if [ "$omlx_host" != "$FXLLA_HOST" ]; then
+      warn "omlx needs OMLX_API_KEY to listen on $FXLLA_HOST; binding $omlx_host. For other machines, use 'fxlla serve'."
+      # Probe and register where omlx really listens: a LAN address such as
+      # 10.x does not reach a loopback bind, even from this Mac.
+      local BASE_URL="http://$omlx_host:$FXLLA_PORT/v1"
+    fi
     # shellcheck disable=SC2086
-    nohup "$omlx_bin" serve --model-dir "$dest" --host "$FXLLA_HOST" --port "$FXLLA_PORT" \
+    nohup "$omlx_bin" serve --model-dir "$dest" --host "$omlx_host" --port "$FXLLA_PORT" \
       --base-path "$base" \
       --memory-guard off \
       --no-hf-cache \
@@ -1495,7 +1508,12 @@ cmd_on() {
     *)    id="$dest" ;;
   esac
   for _ in $(seq 1 90); do
-    if curl -sf "$BASE_URL/models" >/dev/null 2>&1; then
+    # omlx with a key guards /v1/models too. The header goes on stdin so the
+    # key stays out of the process list.
+    if { [ "$engine" = omlx ] && [ -n "${OMLX_API_KEY:-}" ] \
+           && printf 'Authorization: Bearer %s\n' "$OMLX_API_KEY" \
+              | curl -sf -H @- "$BASE_URL/models" >/dev/null 2>&1; } \
+       || curl -sf "$BASE_URL/models" >/dev/null 2>&1; then
       echo "$name|$id|$engine" > "$CURRENT_FILE"
       touch "$ACT_FILE"
       _sync_opencode "$id" "$name (local)" >/dev/null

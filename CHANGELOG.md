@@ -174,6 +174,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
   prevent.
 
 ### Fixed
+- `fxlla on` with an omlx model exited at once under omlx 0.8.5 when
+  `FXLLA_HOST` was not loopback (for example `0.0.0.0`): omlx now refuses a
+  network bind without an API key and has no opt-out. Without `OMLX_API_KEY`,
+  `fxlla on` now binds omlx to 127.0.0.1 and says so; for other machines, use
+  `fxlla serve`, whose engines already listen on loopback only.
 - The embedding server started by `fxlla kb` used llama.cpp's default
   512-token batch, so a chunk of dense text over 512 tokens (a symbol table
   row) failed with HTTP 500 and aborted the whole `kb add`. It now starts

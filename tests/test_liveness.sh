@@ -116,8 +116,27 @@ else
   pass "a process under an omlx path but not running 'omlx serve' is not matched"
 fi
 
+# omlx 0.8.5+ exits on a non-loopback bind without an API key, so `fxlla on`
+# must fall back to loopback rather than start a server that dies at once.
+while IFS='|' read -r host key want; do
+  got="$(_omlx_bind_host "$host" "$key")"
+  if [ "$got" = "$want" ]; then
+    pass "omlx bind host for '$host' key='$key' is $want"
+  else
+    fail "omlx bind host for '$host' key='$key' is $got, expected $want"
+  fi
+done <<'EOF'
+0.0.0.0||127.0.0.1
+0.0.0.0|k|0.0.0.0
+192.168.1.5||127.0.0.1
+10.0.0.33||127.0.0.1
+10.0.0.33|k|10.0.0.33
+127.0.0.1||127.0.0.1
+localhost||localhost
+EOF
+
 printf '\n%s\n' "-----"
-EXPECTED=13
+EXPECTED=20
 if [ "$ran" -ne "$EXPECTED" ]; then
   printf 'FAIL - ran %d assertions, expected %d (the file did not finish)\n' "$ran" "$EXPECTED"
   exit 1

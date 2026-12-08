@@ -493,6 +493,15 @@ _pid_is() {
   ps -ww -o command= -p "$p" 2>/dev/null | grep -qE -- "$pat"
 }
 
+# Host for a single-model omlx server: $1 is FXLLA_HOST, $2 is OMLX_API_KEY.
+# omlx 0.8.5+ exits on a non-loopback bind without a key, so fall back to
+# loopback unless a key is set.
+_omlx_bind_host() {
+  case "$1" in
+    127.*|localhost|::1) printf '%s\n' "$1" ;;
+    *) if [ -n "$2" ]; then printf '%s\n' "$1"; else printf '127.0.0.1\n'; fi ;;
+  esac
+}
 server_pid()   { [ -f "$PID_FILE" ] && cat "$PID_FILE" 2>/dev/null || true; }
 # Any of the four engines can be behind this pid: gguf models run llama-server,
 # MLX ones mlx_lm.server, OMLX ones `omlx serve`, MTPLX ones a python running
