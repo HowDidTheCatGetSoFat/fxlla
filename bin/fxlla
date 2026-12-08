@@ -1443,7 +1443,6 @@ cmd_on() {
   elif [ "$engine" = omlx ]; then
     local omlx_bin="${FXLLA_OMLX_BIN:-omlx}"
     need "$omlx_bin"
-    info "Starting $name (omlx) at $BASE_URL ..."
     # Mirrors cmd_backend's omlx launch; see the rationale for the flags there.
     # This second launch site has drifted from cmd_backend before, so keep the
     # two in step.
@@ -1462,6 +1461,7 @@ cmd_on() {
       # 10.x does not reach a loopback bind, even from this Mac.
       local BASE_URL="http://$omlx_host:$FXLLA_PORT/v1"
     fi
+    info "Starting $name (omlx) at $BASE_URL ..."
     # shellcheck disable=SC2086
     nohup "$omlx_bin" serve --model-dir "$dest" --host "$omlx_host" --port "$FXLLA_PORT" \
       --base-path "$base" \
